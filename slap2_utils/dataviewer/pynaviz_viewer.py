@@ -263,6 +263,16 @@ def build_scope_payload(
         "epochs": time_support,
     }
 
+    if aligned.shape[0] > 0 and aligned.shape[1] > 0 and roi_movie_normalize != "none":
+        norm_arr = _normalize_trace_matrix(aligned.values, mode=roi_movie_normalize)
+        payload["normalized_traces"] = nap.TsdFrame(
+            t=np.asarray(aligned.t, dtype=np.float64),
+            d=norm_arr,
+            time_support=aligned.time_support,
+            columns=list(aligned.columns),
+            metadata=aligned.metadata if hasattr(aligned, "metadata") else None,
+        )
+
     if include_roi_movie and aligned.shape[0] > 0 and aligned.shape[1] > 0:
         payload["roi_activity"] = build_roi_activity_tensor(
             datafile,
