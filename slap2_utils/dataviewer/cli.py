@@ -1,12 +1,11 @@
 import sys
-from PyQt6.QtWidgets import QApplication
-from slap2_utils.dataviewer.mainWindow import MainWindow
+
+from slap2_utils.dataviewer.launcher import _main
+
 
 def main():
-    app = QApplication(sys.argv)
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
+    sys.exit(_main(sys.argv[1:]))
+
 
 if __name__ == "__main__":
     main()

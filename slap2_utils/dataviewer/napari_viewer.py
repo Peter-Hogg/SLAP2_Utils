@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -194,6 +195,59 @@ def build_lazy_roi_volume(
     return activity_4d, labels_3d, z_positions, aligned_traces
 
 
+def _load_ref_stack(
+    ref_stack: Union[str, os.PathLike, np.ndarray],
+    z_positions: np.ndarray,
+    channel_idx: int = 0,
+) -> Tuple[np.ndarray, float, float]:
+    """Load a SLAP2 reference stack TIFF or array and compute ``(stack_3d, z_step, z_translate)``.
+
+    If ``ref_stack`` is a SLAP2 reference TIFF containing ``zsAbsolute`` in its
+    TIFF comment JSON, aligns its Z-axis in physical micrometers to ``z_positions``.
+    """
+    ref_zs = None
+    if isinstance(ref_stack, (str, os.PathLike)):
+        import tifffile
+
+        path_str = os.fspath(ref_stack)
+        try:
+            comment = tifffile.tiffcomment(path_str)
+            if comment:
+                info = json.loads(comment)
+                zs_abs = info.get("zsAbsolute")
+                if zs_abs is not None:
+                    ref_zs = np.atleast_1d(np.asarray(zs_abs, dtype=np.float64))
+        except Exception:
+            ref_zs = None
+        stack_arr = tifffile.imread(path_str)
+    else:
+        stack_arr = np.asarray(ref_stack)
+
+    # Collapse 4D (channel, z, y, x) or (z, channel, y, x) to 3D (z, y, x)
+    if stack_arr.ndim == 4:
+        if stack_arr.shape[0] <= 4:
+            stack_arr = stack_arr[min(channel_idx, stack_arr.shape[0] - 1)]
+        else:
+            stack_arr = stack_arr[:, min(channel_idx, stack_arr.shape[1] - 1)]
+
+    z_step = 1.0
+    z_translate = 0.0
+    if ref_zs is not None and ref_zs.size >= 2:
+        diffs = np.diff(ref_zs)
+        pos_diffs = np.abs(diffs[diffs != 0])
+        if pos_diffs.size > 0:
+            z_step = float(np.median(pos_diffs))
+        if z_positions.size > 0:
+            z_translate = float(ref_zs[0] - z_positions[0])
+    elif z_positions.size >= 2:
+        diffs = np.diff(z_positions)
+        pos_diffs = np.abs(diffs[diffs != 0])
+        if pos_diffs.size > 0:
+            z_step = float(np.median(pos_diffs))
+
+    return stack_arr, z_step, z_translate
+
+
 def view_rois_3d(
     datafile,
     chIdx: int = 1,
@@ -201,6 +255,7 @@ def view_rois_3d(
     roi_metadata: Optional[Dict[int, dict]] = None,
     roi_indices: Optional[Sequence[int]] = None,
     ref_stack: Optional[Union[str, os.PathLike, np.ndarray]] = None,
+    ref_opacity: float = 0.35,
     target_rate: Optional[float] = None,
     method: str = "bin_average",
     normalize: str = "minmax",
@@ -211,6 +266,9 @@ def view_rois_3d(
     run: bool = True,
 ):
     """Open a fast, lazy-loaded 3D/4D SLAP2 ROI activity viewer in ``napari``.
+
+    Supports ghosting an anatomical reference Z-stack (``.tif`` or ndarray)
+    aligned in physical Z-microns behind the additive pseudo-colored ROI layer.
 
     Requires the optional ``napari`` extra (``uv sync --extra napari``).
 
@@ -241,15 +299,6 @@ def view_rois_3d(
 
     viewer = napari.Viewer(title=f"SLAP2 3D ROIs - {os.path.basename(datafile.filename)}")
 
-    if ref_stack is not None:
-        if isinstance(ref_stack, (str, os.PathLike)):
-            import tifffile
-
-            stack_arr = tifffile.imread(os.fspath(ref_stack))
-        else:
-            stack_arr = np.asarray(ref_stack)
-        viewer.add_image(stack_arr, name="ref_stack", colormap="gray", blending="additive")
-
     z_step = 1.0
     if z_positions.size >= 2:
         diffs = np.diff(z_positions)
@@ -257,10 +306,34 @@ def view_rois_3d(
         if pos_diffs.size > 0:
             z_step = float(np.median(pos_diffs))
 
+    if ref_stack is not None:
+        stack_arr, ref_z_step, ref_z_translate = _load_ref_stack(
+            ref_stack, z_positions=z_positions, channel_idx=max(0, int(chIdx) - 1)
+        )
+        p_low, p_high = np.nanpercentile(stack_arr, [1.0, 99.5])
+        contrast = (float(p_low), float(p_high)) if p_high > p_low else None
+        if stack_arr.ndim == 3:
+            ref_scale = (ref_z_step, 1.0, 1.0)
+            ref_translate = (ref_z_translate, 0.0, 0.0)
+        else:
+            ref_scale = (1.0, 1.0)
+            ref_translate = (0.0, 0.0)
+        viewer.add_image(
+            stack_arr,
+            name="ref_stack (ghost)",
+            colormap="gray",
+            opacity=float(ref_opacity),
+            blending="translucent",
+            contrast_limits=contrast,
+            scale=ref_scale,
+            translate=ref_translate,
+        )
+
     viewer.add_image(
         activity_4d,
         name="roi_activity",
         colormap=colormap,
+        blending="additive" if ref_stack is not None else "translucent",
         contrast_limits=(0.0, 1.0) if normalize == "minmax" else None,
         scale=(1.0, z_step, float(downsample_spatial), float(downsample_spatial)),
         multiscale=False,
