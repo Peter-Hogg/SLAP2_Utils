@@ -41,6 +41,7 @@ def build_scope_payload(
     stim_times=None,
     events: Optional[nap.TsGroup] = None,
     include_native_groups: bool = True,
+    max_native_groups: int = 16,
     backend: Optional[str] = None,
 ) -> Dict[str, object]:
     """Build a synchronized dictionary of pynapple objects for ``pynaviz.scope()``.
@@ -62,8 +63,12 @@ def build_scope_payload(
     events : nap.TsGroup or None, optional
         Optional native-rate detected events (e.g. from downstream detector).
     include_native_groups : bool, optional
-        If True and multiple rate groups exist, include each native-rate
-        ``TsdFrame`` alongside ``aligned_traces``.
+        If True and multiple rate groups exist (up to ``max_native_groups``),
+        include each native-rate ``TsdFrame`` alongside ``aligned_traces``.
+    max_native_groups : int, optional
+        Maximum number of native rate-group entries to add to the variable panel
+        (default 16) so large 3D scans with hundreds of distinct line phases do
+        not flood the UI. Set to ``None`` to include all groups.
     backend : {"jax", "numba", None}, optional
         Optional pynapple compute backend (e.g. ``"jax"`` for GPU via pynajax).
 
@@ -94,7 +99,8 @@ def build_scope_payload(
         "epochs": time_support,
     }
 
-    if include_native_groups and len(rate_groups) > 1:
+    within_limit = max_native_groups is None or len(rate_groups) <= max_native_groups
+    if include_native_groups and len(rate_groups) > 1 and within_limit:
         for key, frame in rate_groups.items():
             if isinstance(key, tuple):
                 label = f"native_{key[0]}Hz_g{key[1]}"
@@ -121,7 +127,9 @@ def view_traces(
     stim_times=None,
     events: Optional[nap.TsGroup] = None,
     include_native_groups: bool = True,
+    max_native_groups: int = 16,
     backend: Optional[str] = "jax",
+    layout_path: Optional[str] = None,
 ):
     """Launch the GPU-accelerated ``pynaviz.scope`` interactive viewer for SLAP2 traces."""
     import pynaviz
@@ -135,6 +143,7 @@ def view_traces(
         stim_times=stim_times,
         events=events,
         include_native_groups=include_native_groups,
+        max_native_groups=max_native_groups,
         backend=backend,
     )
-    return pynaviz.scope(payload)
+    return pynaviz.scope(payload, layout_path=layout_path)
