@@ -157,11 +157,20 @@ def build_roi_activity_tensor(
         movie_flat[:, pix_idxs] = norm_vals[:, col_pos : col_pos + 1]
 
     movie = movie_flat.reshape((n_times, h_ds, w_ds))
-    return nap.TsdTensor(
-        t=t_arr,
-        d=movie,
-        time_support=aligned_traces.time_support,
-    )
+    # pygfx.Texture requires a CPU buffer (memoryview) to upload to wgpu/Vulkan;
+    # keep the TsdTensor backed by a CPU numpy array even when pynajax ("jax") is active.
+    prev_backend = nap.nap_config.backend
+    if prev_backend != "numba":
+        nap.nap_config.set_backend("numba")
+    try:
+        return nap.TsdTensor(
+            t=t_arr,
+            d=movie,
+            time_support=aligned_traces.time_support,
+        )
+    finally:
+        if prev_backend != "numba":
+            nap.nap_config.set_backend(prev_backend)
 
 
 def _format_stim_times(stim_times, time_support: nap.IntervalSet) -> Union[nap.Ts, nap.TsGroup]:
