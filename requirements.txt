@@ -9,6 +9,7 @@ matplotlib
 vispy
 notebook
 pyneurotrace
-zarr          
+zarr
 dask
 cython
+pynapple

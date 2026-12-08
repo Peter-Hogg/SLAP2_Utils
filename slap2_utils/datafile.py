@@ -4,7 +4,14 @@ import numpy as np
 
 from .subclasses.metadata import MetaData
 from .utils.file_header import load_file_header_v2
-from .utils.line_header import parseLineHeader
+from .utils.line_header import (
+    FLAG_END_OF_ACQ,
+    FLAG_START_OF_ACQ,
+    decodeLineHeaderTimestamps,
+    extractAcquisitionIntervals,
+    extractLineHeaderFields,
+    parseLineHeader,
+)
 
 
 class DataFile():
@@ -258,6 +265,168 @@ class DataFile():
             ))
 
         return headers[0] if scalarResult else headers
+
+    def _validate_line_cycle_indices(self, lineIndices, cycleIndices):
+        lineValues = np.asarray(lineIndices)
+        cycleValues = np.asarray(cycleIndices)
+        scalarResult = lineValues.ndim == 0 and cycleValues.ndim == 0
+
+        lineValues = lineValues.ravel()
+        cycleValues = cycleValues.ravel()
+        if lineValues.size == 0 and cycleValues.size == 0:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), False
+        if cycleValues.size == 1 and lineValues.size > 1:
+            cycleValues = np.full(lineValues.shape, cycleValues[0])
+        if lineValues.size != cycleValues.size:
+            raise ValueError("Number of cycle indices must match number of line indices")
+
+        try:
+            finite = np.all(np.isfinite(lineValues)) and np.all(np.isfinite(cycleValues))
+            integral = (np.all(lineValues == np.floor(lineValues)) and
+                        np.all(cycleValues == np.floor(cycleValues)))
+        except TypeError as exc:
+            raise ValueError("All indices must be finite integers") from exc
+        if not finite or not integral:
+            raise ValueError("All indices must be finite integers")
+
+        lineValues = lineValues.astype(np.int64)
+        cycleValues = cycleValues.astype(np.int64)
+        if np.any(lineValues <= 0) or np.any(cycleValues <= 0):
+            raise ValueError("All indices must be positive integers (Matlab indexing)")
+        if np.any(lineValues > int(self.header['linesPerCycle'])):
+            raise ValueError("Line indices must be <= linesPerCycle")
+        if np.any(cycleValues > self.numCycles):
+            raise ValueError("Cycle indices must be <= numCycles")
+
+        return lineValues, cycleValues, scalarResult
+
+    def getLineTimestamps(
+        self,
+        lineIndices=None,
+        cycleIndices=None,
+        referenceTimestamp=None,
+        return_flags=False,
+    ):
+        """Vectorized extraction of line timestamps (seconds) from binary line headers.
+
+        Parameters
+        ----------
+        lineIndices : array_like or None, optional
+            Positive one-based line indices within a cycle. When both
+            ``lineIndices`` and ``cycleIndices`` are ``None``, returns all line
+            timestamps with shape ``(linesPerCycle, numCycles)`` (chronological
+            order is ``timestamps.ravel('F')``).
+        cycleIndices : array_like or None, optional
+            Positive one-based cycle indices. A scalar is broadcast across
+            multiple line indices.
+        referenceTimestamp : int or None, optional
+            FPGA tick used as t = 0. Defaults to ``self.header['referenceTimestamp']``.
+        return_flags : bool, optional
+            If True, return ``(timestamps_s, flags)`` where ``flags`` is a dict
+            with ``"rawFlags"``, ``"startOfAcq"``, ``"endOfAcq"``, and
+            ``"acqNumber"`` arrays matching the shape of ``timestamps_s``.
+
+        Returns
+        -------
+        np.ndarray or float or tuple
+            Relative timestamps in seconds (float64), or ``(timestamps_s, flags)``
+            when ``return_flags=True``.
+        """
+        if (lineIndices is None) != (cycleIndices is None):
+            raise ValueError("Both lineIndices and cycleIndices must be provided together, or both None")
+
+        ref_ts = (
+            self.header.get('referenceTimestamp')
+            if referenceTimestamp is None
+            else referenceTimestamp
+        )
+        clock_hz = self.header.get('fpgaSystemClock_Hz')
+
+        if lineIndices is None and cycleIndices is None:
+            fields = extractLineHeaderFields(
+                self.rawData,
+                self.lineHeaderIdxs,
+                int(self.header['bytesPerCycle']),
+                int(self.numCycles),
+                include_flags=return_flags,
+                include_acq_number=return_flags,
+            )
+            timestamps_s = decodeLineHeaderTimestamps(
+                fields['timestamp'],
+                fpgaSystemClock_Hz=clock_hz,
+                referenceTimestamp=ref_ts,
+            )
+            if not return_flags:
+                return timestamps_s
+            raw_flags = fields['rawFlags']
+            flags = {
+                'rawFlags': raw_flags,
+                'startOfAcq': (raw_flags & FLAG_START_OF_ACQ) != 0,
+                'endOfAcq': (raw_flags & FLAG_END_OF_ACQ) != 0,
+                'acqNumber': fields['acqNumber'],
+            }
+            return timestamps_s, flags
+
+        lineValues, cycleValues, scalarResult = self._validate_line_cycle_indices(
+            lineIndices, cycleIndices
+        )
+        fields = extractLineHeaderFields(
+            self.rawData,
+            self.lineHeaderIdxs,
+            int(self.header['bytesPerCycle']),
+            int(self.numCycles),
+            lineIndices=lineValues,
+            cycleIndices=cycleValues,
+            include_flags=return_flags,
+            include_acq_number=return_flags,
+        )
+        timestamps_s = decodeLineHeaderTimestamps(
+            fields['timestamp'],
+            fpgaSystemClock_Hz=clock_hz,
+            referenceTimestamp=ref_ts,
+        )
+        if scalarResult:
+            ts_out = float(timestamps_s[0])
+            if not return_flags:
+                return ts_out
+            raw_flag = np.uint32(fields['rawFlags'][0])
+            flags = {
+                'rawFlags': raw_flag,
+                'startOfAcq': bool(int(raw_flag) & FLAG_START_OF_ACQ),
+                'endOfAcq': bool(int(raw_flag) & FLAG_END_OF_ACQ),
+                'acqNumber': np.uint32(fields['acqNumber'][0]),
+            }
+            return ts_out, flags
+
+        if not return_flags:
+            return timestamps_s
+        raw_flags = fields['rawFlags']
+        flags = {
+            'rawFlags': raw_flags,
+            'startOfAcq': (raw_flags & FLAG_START_OF_ACQ) != 0,
+            'endOfAcq': (raw_flags & FLAG_END_OF_ACQ) != 0,
+            'acqNumber': fields['acqNumber'],
+        }
+        return timestamps_s, flags
+
+    def getAcquisitionIntervals(self, referenceTimestamp=None):
+        """Return ``(start_s, end_s)`` acquisition epoch intervals from line flags.
+
+        Returns
+        -------
+        np.ndarray
+            Float64 array of shape ``(n_epochs, 2)`` with ``[start_s, end_s]``
+            rows in seconds relative to ``referenceTimestamp``.
+        """
+        timestamps_s, flags = self.getLineTimestamps(
+            referenceTimestamp=referenceTimestamp,
+            return_flags=True,
+        )
+        return extractAcquisitionIntervals(
+            timestamps_s.ravel(order='F'),
+            flags['rawFlags'].ravel(order='F'),
+            acq_numbers=flags['acqNumber'].ravel(order='F'),
+        )
 
     def getLineData(self, lineIndices, cycleIndices, iChannel=None, method="Cython"):
         """Get line data from the data file.

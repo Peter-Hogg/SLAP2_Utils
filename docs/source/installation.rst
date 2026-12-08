@@ -1,17 +1,22 @@
 Installation
 ============
 
-`SLAP2 Utils` can be installed with pip:
+`SLAP2 Utils` can be installed with `uv <https://docs.astral.sh/uv/>`_ (recommended) or ``pip``:
 
 .. code-block:: shell
 
+   uv add slap2-utils
+   # or
    pip install SLAP2-UTILS
 
-You can also clone this repository by typing the following on the command prompt (provided that you have GitHub installed):
+For local development using ``uv``:
 
 .. code-block:: shell
 
    git clone https://github.com/Peter-Hogg/SLAP2_Utils.git
+   cd SLAP2_Utils
+   uv sync --dev
+   uv run pytest
 
 All dependencies for `SLAP2 Utils` will be installed during installation with the exception of Cupy.
 Users must manually install Cupy for GPU accelerated functions to work.

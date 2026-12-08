@@ -211,6 +211,177 @@ class Trace:
 
         return trace, sumDataWeighted, sumExpected, sumExpectedWeighted
 
+    def _load_trace_pixel_data(self, trace_pixel):
+        """Return a 2D float64 array of shape ``(len(lineIdxs), numCycles)`` for a TracePixel.
+
+        Supports both single ``DataFile`` and ``MultiDataFiles`` instances without
+        re-opening memory maps per pixel.
+        """
+        if trace_pixel.isLoaded and trace_pixel.data is not None:
+            if len(trace_pixel.data) == 0:
+                return np.empty((0, int(self.dataFile.numCycles)), dtype=np.float64)
+            return np.asarray(trace_pixel.data, dtype=np.float64)
+
+        byte_offsets = trace_pixel.byteOffsets
+        if not byte_offsets:
+            trace_pixel.data = []
+            trace_pixel.isLoaded = True
+            return np.empty((0, int(self.dataFile.numCycles)), dtype=np.float64)
+
+        sub_files = getattr(self.dataFile, "hDataFiles", None)
+        if sub_files is None:
+            if hasattr(self.dataFile, "rawData") and len(self.dataFile.rawData) > 0:
+                sub_files = [self.dataFile]
+            else:
+                # Fallback to legacy TracePixel.load() for custom/mock objects
+                trace_pixel.load()
+                return np.asarray(trace_pixel.data, dtype=np.float64)
+
+        pix_sample_offsets = np.asarray(byte_offsets, dtype=np.int64) // 2
+        blocks = []
+        for df in sub_files:
+            n_cyc = int(df.numCycles)
+            if n_cyc == 0:
+                continue
+            first_offset = int(df.header["firstCycleOffsetBytes"])
+            bytes_per_cycle = int(df.header["bytesPerCycle"])
+            cycle_sample_offsets = (
+                first_offset + np.arange(n_cyc, dtype=np.int64) * bytes_per_cycle
+            ) // 2
+            sample_idxs = pix_sample_offsets[:, None] + cycle_sample_offsets[None, :] - 1
+            raw = df.rawData
+            max_idx = len(raw) - 1
+            if max_idx >= 0 and np.any(sample_idxs > max_idx):
+                sample_idxs = np.clip(sample_idxs, 0, max_idx)
+            blocks.append(raw[sample_idxs])
+
+        if not blocks:
+            arr = np.empty((len(byte_offsets), 0), dtype=np.int16)
+        elif len(blocks) == 1:
+            arr = blocks[0]
+        else:
+            arr = np.concatenate(blocks, axis=1)
+
+        trace_pixel.data = [arr[i, :] for i in range(arr.shape[0])]
+        trace_pixel.isLoaded = True
+        return arr.astype(np.float64, copy=False)
+
+    def extract_native(self, line_timestamps=None, aggregation="weighted_sum"):
+        """Extract the trace at its native hardware acquisition timestamps.
+
+        Unlike :meth:`process`, this method does not expand the signal onto the
+        full line grid or apply temporal convolution. It uses each
+        ``TracePixel``'s ``lineIdxs`` together with the hardware line timestamps
+        from ``dataFile.getLineTimestamps()``.
+
+        Parameters
+        ----------
+        line_timestamps : np.ndarray or None, optional
+            Precomputed line timestamps in seconds, of shape
+            ``(linesPerCycle, numCycles)`` or 1-D chronological length
+            ``linesPerCycle * numCycles``. If ``None``, computed via
+            ``self.dataFile.getLineTimestamps()``.
+        aggregation : {"weighted_sum", "weighted_mean"}, optional
+            How to combine spatially weighted superpixels belonging to the ROI
+            (default is ``"weighted_sum"``).
+
+        Returns
+        -------
+        timestamps_s : np.ndarray
+            1-D float64 array of native sample timestamps in seconds, sorted
+            chronologically.
+        values : np.ndarray
+            1-D float64 array of trace values aligned with ``timestamps_s``.
+        """
+        if aggregation not in ("weighted_sum", "weighted_mean"):
+            raise ValueError(
+                f"aggregation must be 'weighted_sum' or 'weighted_mean', got {aggregation!r}"
+            )
+
+        lines_per_cycle = int(self.dataFile.header["linesPerCycle"])
+        num_cycles = int(self.dataFile.numCycles)
+        if lines_per_cycle == 0 or num_cycles == 0 or not self.TracePixels:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+        active_pixels = [tp for tp in self.TracePixels if len(tp.lineIdxs) > 0]
+        if not active_pixels:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+        if line_timestamps is None:
+            ts_grid = self.dataFile.getLineTimestamps()
+        else:
+            ts_grid = np.asarray(line_timestamps, dtype=np.float64)
+            if ts_grid.ndim == 1:
+                ts_grid = ts_grid.reshape((lines_per_cycle, num_cycles), order="F")
+            elif ts_grid.shape != (lines_per_cycle, num_cycles):
+                raise ValueError(
+                    f"line_timestamps shape {ts_grid.shape} does not match "
+                    f"({lines_per_cycle}, {num_cycles})"
+                )
+
+        pixel_data = []
+        pixel_weights = []
+        pixel_line_idxs = []
+        for tp in active_pixels:
+            data_2d = self._load_trace_pixel_data(tp)
+            w = (
+                float(tp.superPixelNumPixelsSelected) / float(tp.superPixelNumPixels)
+                if tp.superPixelNumPixels > 0
+                else 1.0
+            )
+            pixel_data.append(data_2d)
+            pixel_weights.append(w)
+            pixel_line_idxs.append(np.asarray(tp.lineIdxs, dtype=np.int64))
+
+        visits_per_cycle = [len(idxs) for idxs in pixel_line_idxs]
+        if len(set(visits_per_cycle)) == 1:
+            # Uniform visit count per cycle across all superpixels in this ROI
+            # (covers both single-line/shared-line Integrate ROIs and multi-line Raster ROIs).
+            n_visits = visits_per_cycle[0]
+            weighted_sum = np.zeros((n_visits, num_cycles), dtype=np.float64)
+            ts_sum = np.zeros((n_visits, num_cycles), dtype=np.float64)
+            total_weight = float(sum(pixel_weights))
+
+            for data_2d, w, l_idxs in zip(pixel_data, pixel_weights, pixel_line_idxs):
+                weighted_sum += w * data_2d
+                ts_sum += ts_grid[l_idxs, :]
+
+            ts_2d = ts_sum / float(len(active_pixels))
+            vals_2d = (
+                weighted_sum / total_weight
+                if (aggregation == "weighted_mean" and total_weight > 0)
+                else weighted_sum
+            )
+        else:
+            # Irregular fallback: aggregate across unique line indices present in this ROI.
+            unique_lines = np.unique(np.concatenate(pixel_line_idxs))
+            line_to_row = {int(l): i for i, l in enumerate(unique_lines)}
+            weighted_sum = np.zeros((unique_lines.size, num_cycles), dtype=np.float64)
+            weight_per_line = np.zeros(unique_lines.size, dtype=np.float64)
+
+            for data_2d, w, l_idxs in zip(pixel_data, pixel_weights, pixel_line_idxs):
+                for k, l_idx in enumerate(l_idxs):
+                    row = line_to_row[int(l_idx)]
+                    weighted_sum[row, :] += w * data_2d[k, :]
+                    weight_per_line[row] += w
+
+            ts_2d = ts_grid[unique_lines, :]
+            if aggregation == "weighted_mean":
+                denom = np.where(weight_per_line > 0, weight_per_line, 1.0)[:, None]
+                vals_2d = weighted_sum / denom
+            else:
+                vals_2d = weighted_sum
+
+        timestamps_s = ts_2d.ravel(order="F")
+        values = vals_2d.ravel(order="F")
+
+        if timestamps_s.size > 1 and np.any(timestamps_s[1:] < timestamps_s[:-1]):
+            order = np.argsort(timestamps_s, kind="mergesort")
+            timestamps_s = timestamps_s[order]
+            values = values[order]
+
+        return timestamps_s, values
+
 
     def getRawSuperPixel(self,superpixel=1):
         """
@@ -306,6 +477,115 @@ class Trace:
         self.TracePixels = ordered_trace
 
 
+    def _get_z_replacement_lookup(self):
+        """Return cached sorted replacement map and superpixel pixel counts for ``self.zIdx``."""
+        cache = getattr(self.dataFile, "_z_replacement_cache", None)
+        if cache is None:
+            cache = {}
+            try:
+                self.dataFile._z_replacement_cache = cache
+            except AttributeError:
+                pass
+
+        if self.zIdx in cache:
+            return cache[self.zIdx]
+
+        dmdNumPix = int(
+            self.dataFile.header["dmdPixelsPerRow"]
+            * self.dataFile.header["dmdPixelsPerColumn"]
+        )
+        raw_map = self.dataFile.zPixelReplacementMaps[self.zIdx - 1]
+        if raw_map is None or len(raw_map) == 0:
+            pixelReplacementMap = np.zeros((2, 0), dtype=np.uint32)
+        else:
+            pixelReplacementMap = np.array(raw_map, copy=True)
+            if pixelReplacementMap.ndim == 1:
+                if pixelReplacementMap.size % 2 == 0:
+                    pixelReplacementMap = pixelReplacementMap.reshape((2, -1))
+                else:
+                    raise ValueError(
+                        f"Unexpected 1D pixelReplacementMap with odd length: {pixelReplacementMap.size}"
+                    )
+            elif pixelReplacementMap.ndim == 2 and pixelReplacementMap.shape[0] != 2:
+                if pixelReplacementMap.shape[1] == 2:
+                    pixelReplacementMap = pixelReplacementMap.T
+                else:
+                    raise ValueError(
+                        f"Unexpected shape for pixelReplacementMap: {pixelReplacementMap.shape}"
+                    )
+
+        if pixelReplacementMap.shape[1] > 0:
+            intMask = pixelReplacementMap[1, :] >= dmdNumPix
+            if np.any(intMask):
+                pixelReplacementMap[0, intMask] = pixelReplacementMap[0, intMask] + dmdNumPix
+
+            src = pixelReplacementMap[0]
+            dst = pixelReplacementMap[1]
+            order = np.argsort(src, kind="stable")
+            src_sorted = src[order]
+            dst_sorted = dst[order]
+            sp_ids, sp_counts = np.unique(dst, return_counts=True)
+            sp_count_map = dict(zip(sp_ids.tolist(), sp_counts.tolist()))
+        else:
+            src_sorted = np.empty(0, dtype=np.uint32)
+            dst_sorted = np.empty(0, dtype=np.uint32)
+            sp_count_map = {}
+
+        entry = (src_sorted, dst_sorted, sp_count_map)
+        cache[self.zIdx] = entry
+        return entry
+
+    def _get_superpixel_line_index(self):
+        """Build and cache ``{zIdx: {superPixelId: (lineIdxs, baseByteOffsets, chStrides)}}``."""
+        index = getattr(self.dataFile, "_superpixel_line_index", None)
+        if index is not None:
+            return index
+
+        first_cycle_offset = int(self.dataFile.header["firstCycleOffsetBytes"])
+        index = {}
+        for lineIdx in range(len(self.dataFile.lineSuperPixelIDs)):
+            z = int(self.dataFile.lineFastZIdxs[lineIdx])
+            rawLineSuperPixels = self.dataFile.lineSuperPixelIDs[lineIdx]
+            if isinstance(rawLineSuperPixels, list):
+                lineSuperPixelIDs = (
+                    rawLineSuperPixels[0]
+                    if len(rawLineSuperPixels) > 0
+                    else np.array([], dtype=np.uint32)
+                )
+            elif getattr(rawLineSuperPixels, "ndim", 1) > 1:
+                lineSuperPixelIDs = (
+                    rawLineSuperPixels[0]
+                    if rawLineSuperPixels.size > 0
+                    else np.array([], dtype=np.uint32)
+                )
+            else:
+                lineSuperPixelIDs = np.asarray(rawLineSuperPixels).ravel()
+
+            n_sp = int(lineSuperPixelIDs.size)
+            if n_sp == 0:
+                continue
+
+            z_dict = index.setdefault(z, {})
+            line_start_bytes = int(self.dataFile.lineDataStartIdxs[lineIdx]) * 2
+            ch_stride = n_sp * 2
+
+            uniq_ids, first_pos = np.unique(lineSuperPixelIDs, return_index=True)
+            for sp_id, pos in zip(uniq_ids.tolist(), first_pos.tolist()):
+                base_offset = int(pos * 2 + line_start_bytes - first_cycle_offset)
+                rec = z_dict.get(sp_id)
+                if rec is None:
+                    z_dict[sp_id] = ([lineIdx], [base_offset], [ch_stride])
+                else:
+                    rec[0].append(lineIdx)
+                    rec[1].append(base_offset)
+                    rec[2].append(ch_stride)
+
+        try:
+            self.dataFile._superpixel_line_index = index
+        except AttributeError:
+            pass
+        return index
+
     def getTracePixels(self, pixelIdxs):
         """
         Sets up the initial TracePixel fields and returns the TracePixels with new and existing TracePixels.
@@ -320,156 +600,79 @@ class Trace:
         list
             A list of TracePixel objects.
         """
+        pixelIDs = np.unique(np.asarray(pixelIdxs, dtype=np.int64)) - 1
+        src_sorted, dst_sorted, sp_count_map = self._get_z_replacement_lookup()
 
-        # Get unique pixel indices and adjust for 0-based indexing
-        pixelIDs = np.unique(pixelIdxs)
-        for i in range(len(pixelIDs)):
-            pixelIDs[i] = pixelIDs[i] - 1
+        if pixelIDs.size > 0 and src_sorted.size > 0:
+            pos = np.searchsorted(src_sorted, pixelIDs, side="left")
+            in_bounds = pos < src_sorted.size
+            matched = np.zeros(pixelIDs.shape, dtype=bool)
+            matched[in_bounds] = src_sorted[pos[in_bounds]] == pixelIDs[in_bounds]
+            validSuperPixelIDs = dst_sorted[pos[matched]]
+            validSuperPixelIDs, validCounts = np.unique(validSuperPixelIDs, return_counts=True)
+        else:
+            validSuperPixelIDs = np.empty(0, dtype=np.uint32)
+            validCounts = np.empty(0, dtype=np.int64)
 
-        # Load DMD (Digital Micro-mirror Device) pixel data
-        dmdNumPix = self.dataFile.header['dmdPixelsPerRow'] * self.dataFile.header['dmdPixelsPerColumn']
-        pixelReplacementMap = copy.deepcopy(self.dataFile.zPixelReplacementMaps[self.zIdx - 1])
-
-        # --- Validate and reshape replacement map ---
-        if pixelReplacementMap is None or len(pixelReplacementMap) == 0:
-            pixelReplacementMap = np.zeros((2, 0), dtype=np.uint32)
-        elif pixelReplacementMap.ndim == 1:
-            if pixelReplacementMap.size % 2 == 0:
-                pixelReplacementMap = pixelReplacementMap.reshape((2, -1))
-            else:
-                raise ValueError(f"Unexpected 1D pixelReplacementMap with odd length: {pixelReplacementMap.size}")
-        elif pixelReplacementMap.ndim == 2 and pixelReplacementMap.shape[0] != 2:
-            if pixelReplacementMap.shape[1] == 2:
-                pixelReplacementMap = pixelReplacementMap.T
-            else:
-                raise ValueError(f"Unexpected shape for pixelReplacementMap: {pixelReplacementMap.shape}")
-
-        # Identify pixels that exceed the number of DMD pixels
-        intMask = pixelReplacementMap[1, :] >= dmdNumPix
-
-        # Adjust pixelReplacementMap for these identified pixels
-        j = 0
-        for i in intMask:
-            if i:
-                pixelReplacementMap[0, j] = pixelReplacementMap[0, j] + dmdNumPix
-            j = j + 1
-
-        # Sort pixelReplacementMap by the first column
-        sortIdxs = np.argsort(pixelReplacementMap[0])
-
-        # Find superpixel IDs corresponding to the given pixel indices
-        idxs1 = ismembc2(pixelIDs, pixelReplacementMap[0])
-        validSuperPixelIDs = pixelReplacementMap[1, idxs1]
-        validSuperPixelIDs, validCounts = np.unique(validSuperPixelIDs, return_counts=True)
-
-        # Extract existing superpixel IDs from TracePixels
         existingSuperPixelIDs = [pixel.superPixelId for pixel in self.TracePixels]
+        if existingSuperPixelIDs and validSuperPixelIDs.size > 0:
+            _, ia, ib = np.intersect1d(
+                validSuperPixelIDs, existingSuperPixelIDs, return_indices=True
+            )
+            validSuperPixelIDs = np.delete(validSuperPixelIDs, ia)
+            validCounts = np.delete(validCounts, ia)
+            ExistingTracePixels = [self.TracePixels[i] for i in ib]
+        else:
+            ExistingTracePixels = []
 
-        # Find intersection of valid and existing superpixel IDs
-        C, ia, ib = np.intersect1d(validSuperPixelIDs, existingSuperPixelIDs, return_indices=True)
+        line_index = self._get_superpixel_line_index()
+        z_lookup = line_index.get(int(self.zIdx), {})
+        ch_offset_mult = int(self.chIdx) - 1
 
-        # Remove intersecting IDs from validSuperPixelIDs and validCounts
-        validSuperPixelIDs = np.delete(validSuperPixelIDs, ia)
-        validCounts = np.delete(validCounts, ia)
+        file_name = self.dataFile.filename
+        bytes_per_cycle = self.dataFile.header["bytesPerCycle"]
+        first_cycle_offset = self.dataFile.header["firstCycleOffsetBytes"]
+        num_cycles = self.dataFile.numCycles
+        lines_per_cycle = self.dataFile.header["linesPerCycle"]
 
-        # Retrieve the corresponding existing TracePixels
-        ExistingTracePixels = [self.TracePixels[i] for i in ib]
+        NewTracePixels = []
+        for sp_id, sel_count in zip(validSuperPixelIDs, validCounts):
+            tp = TracePixel()
+            tp.fileName = file_name
+            tp.bytesPerCycle = bytes_per_cycle
+            tp.firstCycleOffsetBytes = first_cycle_offset
+            tp.numCycles = num_cycles
+            tp.linesPerCycle = lines_per_cycle
+            tp.superPixelId = sp_id
+            tp.superPixelNumPixels = sp_count_map.get(int(sp_id), 0)
+            tp.superPixelNumPixelsSelected = sel_count
 
-        # Initialize new TracePixel
-        NewTracePixel = TracePixel()
-        NewTracePixel.fileName = self.dataFile.filename
-        NewTracePixel.bytesPerCycle = self.dataFile.header['bytesPerCycle']
-        NewTracePixel.firstCycleOffsetBytes = self.dataFile.header['firstCycleOffsetBytes']
-        NewTracePixel.numCycles = self.dataFile.numCycles
-        NewTracePixel.linesPerCycle = self.dataFile.header['linesPerCycle']
+            rec = z_lookup.get(int(sp_id))
+            if rec is not None:
+                l_idxs, base_offs, ch_strides = rec
+                tp.lineIdxs = list(l_idxs)
+                tp.byteOffsets = [
+                    b + s * ch_offset_mult for b, s in zip(base_offs, ch_strides)
+                ]
 
-        # Create a list of new TracePixels based on the valid superpixel IDs
-        NewTracePixels = [copy.deepcopy(NewTracePixel) for x in range(len(validSuperPixelIDs))]
+            NewTracePixels.append(tp)
 
-        # Get the number of pixels per superpixel ID
-        superPixelNumPixelsIDs, superPixelNumPixels = np.unique(pixelReplacementMap[1], return_counts=True)
-
-        # Filter to include only valid superpixel IDs
-        ia = np.where(np.isin(superPixelNumPixelsIDs, validSuperPixelIDs))[0]
-        superPixelNumPixels = superPixelNumPixels[ia]
-
-        # Assign superpixel data to new TracePixels
-        for idx in range(len(NewTracePixels)):
-            NewTracePixels[idx].superPixelId = validSuperPixelIDs[idx]
-            NewTracePixels[idx].superPixelNumPixels = superPixelNumPixels[idx]
-            NewTracePixels[idx].superPixelNumPixelsSelected = validCounts[idx]
-
-        # Iterate over line superpixel IDs and process them
-        for lineIdx in range(len(self.dataFile.lineSuperPixelIDs)):
-            lineZIdx = self.dataFile.lineFastZIdxs[lineIdx]
-
-            # Skip lines that do not match the current z-index
-            if int(lineZIdx) != self.zIdx:
-                continue
-
-            rawLineSuperPixels = self.dataFile.lineSuperPixelIDs[lineIdx]
-            if isinstance(rawLineSuperPixels, list):
-                lineSuperPixelIDs = rawLineSuperPixels[0] if len(rawLineSuperPixels) > 0 else np.array([], dtype=np.uint32)
-            elif getattr(rawLineSuperPixels, 'ndim', 1) > 1:
-                lineSuperPixelIDs = rawLineSuperPixels[0] if rawLineSuperPixels.size > 0 else np.array([], dtype=np.uint32)
-            else:
-                lineSuperPixelIDs = np.asarray(rawLineSuperPixels).ravel()
-            mask = np.isin(validSuperPixelIDs, lineSuperPixelIDs)
-
-            positions = []
-            for i in range(len(mask)):
-                if mask[i]:
-                    firstocc = np.where(lineSuperPixelIDs == validSuperPixelIDs[i])
-                    positions.append(firstocc[0][0] + 1)
-
-            # Calculate byte offsets for the valid positions
-            byteOffsets = [(x - 1) * 2 for x in positions]
-            byteOffsets = [x + len(lineSuperPixelIDs) * 2 * (self.chIdx - 1) for x in byteOffsets]
-            byteOffsets = [x + self.dataFile.lineDataStartIdxs[lineIdx] * 2 for x in byteOffsets]
-            byteOffsets = [int(x - self.dataFile.header['firstCycleOffsetBytes']) for x in byteOffsets]
-
-            pixIdxs = np.where(mask)
-            pixIdxs = [int(x) for x in pixIdxs[0]]
-
-            # Assign byte offsets and line indices to the new TracePixels
-            for i, x in enumerate(pixIdxs):
-                NewTracePixels[x].byteOffsets.append(byteOffsets[pixIdxs.index(x)])
-                NewTracePixels[x].lineIdxs.append(lineIdx)
-
-        # Append existing TracePixels to the list of new TracePixels
-        for x in ExistingTracePixels:
-            NewTracePixels.append(x)
-
-        # Sort the TracePixels by superPixelId
-        TracePixels = NewTracePixels
-        sorted_trace_pixels = sorted(TracePixels, key=lambda x: x.superPixelId)
-
-        return TracePixels
+        NewTracePixels.extend(ExistingTracePixels)
+        return NewTracePixels
 
 
 def ismembc2(A, B):
     """
-    Fast membership test for 2D arrays based on sorted order.
-    Returns a boolean array indicating which rows of A are also present in B.
-    Parameters:
-    - A: 2D numpy array  totest for membership in B
-    - B: 2D numpy array
-    Returns:
-    - boolean numpy array of shape (A.shape[0],)
+    Fast vectorized membership test returning first-occurrence indices in B for elements of A.
     """
-    # Ensure A and B are numpy arrays
     A = np.asarray(A)
     B = np.asarray(B)
-    # Check dimensions
-
-    # Sort rows for both A and B
-    sorted_A = np.sort(A)
-    sorted_B = np.sort(B)
-    # Use numpy's in1d for 1D membership testing
-    # Convert 2D to 1D by viewing in a structured format
-    flag=[]
-    for element in A:
-        if element in B:
-            flag.append(np.where(B==element)[0][0])
-
-    return flag
+    if A.size == 0 or B.size == 0:
+        return []
+    order = np.argsort(B, kind="stable")
+    sorted_B = B[order]
+    pos = np.searchsorted(sorted_B, A, side="left")
+    in_bounds = pos < sorted_B.size
+    matched = np.zeros(A.shape, dtype=bool)
+    matched[in_bounds] = sorted_B[pos[in_bounds]] == A[in_bounds]
+    return order[pos[matched]].tolist()

@@ -5,7 +5,7 @@ import sys
 from slap2_utils.datafile import DataFile
 from slap2_utils.functions import stim
 
-from plotWindows.superPixPlot import superPixelPlot
+from .plotWindows.superPixPlot import superPixelPlot
 
 class tracePixelSelector(QMainWindow):
     def __init__(self, file_paths):

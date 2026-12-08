@@ -5,8 +5,9 @@ import sys
 from slap2_utils.datafile import DataFile
 from slap2_utils.functions import stim
 
-from plotWindows.roiTracePlot import  roiPlot
-from plotWindows.allROITraces import  roiTraces
+from .plotWindows.roiTracePlot import roiPlot
+from .plotWindows.allROITraces import roiTraces
+from .pynaviz_viewer import view_traces
 
 class roiSelector(QMainWindow):
     def __init__(self, file_paths):
@@ -54,6 +55,11 @@ class roiSelector(QMainWindow):
         self.plot_all_button.clicked.connect(self.plot_all_traces)
         layout.addWidget(self.plot_all_button)
 
+        # Add a button to launch GPU-accelerated pynaviz scope
+        self.pynaviz_button = QPushButton("Open in Pynaviz (GPU)")
+        self.pynaviz_button.clicked.connect(self.open_pynaviz)
+        layout.addWidget(self.pynaviz_button)
+
 
         container = QWidget()
         container.setLayout(layout)
@@ -70,3 +76,11 @@ class roiSelector(QMainWindow):
         selected_channel = self.button_group.checkedId()
         self.plot_all_window = roiTraces(selected_channel, self.hDataFile, self.stimTimes)
         self.plot_all_window.show()
+
+    def open_pynaviz(self):
+        selected_channel = self.button_group.checkedId()
+        view_traces(
+            self.hDataFile,
+            chIdx=selected_channel,
+            stim_times=self.stimTimes,
+        )

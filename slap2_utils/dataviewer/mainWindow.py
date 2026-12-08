@@ -5,9 +5,9 @@ from PyQt6.QtCore import Qt
 import sys
 import os
 
-from pixelTraces import tracePixelSelector
-from roiTraces import roiSelector
-from roiPlot import roiInspector
+from .pixelTraces import tracePixelSelector
+from .roiTraces import roiSelector
+from .roiPlot import roiInspector
  
 
 

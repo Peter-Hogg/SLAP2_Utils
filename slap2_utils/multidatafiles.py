@@ -5,6 +5,7 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from .datafile import DataFile
+from .utils.line_header import extractAcquisitionIntervals
 
 
 class MultiDataFiles:
@@ -266,3 +267,197 @@ class MultiDataFiles:
                 outputs[outputIndex] = header
 
         return outputs[0] if scalarResult else outputs
+
+    def getLineTimestamps(
+        self,
+        lineIndices=None,
+        cycleIndices=None,
+        referenceTimestamp=None,
+        return_flags: bool = False,
+    ):
+        """Vectorized extraction of line timestamps spanning constituent data files.
+
+        All timestamps are expressed in seconds relative to a single shared
+        ``referenceTimestamp`` (defaulting to the first constituent file's
+        ``header['referenceTimestamp']``).
+
+        Parameters
+        ----------
+        lineIndices : array_like or None, optional
+            One-based line indices. When both ``lineIndices`` and
+            ``cycleIndices`` are ``None``, returns all line timestamps with
+            shape ``(linesPerCycle, numCycles)``. When ``cycleIndices`` is
+            ``None`` and ``lineIndices`` is provided, treats ``lineIndices``
+            as global one-based line indices across cycles.
+        cycleIndices : array_like or None, optional
+            One-based cycle indices. A scalar is broadcast across ``lineIndices``.
+        referenceTimestamp : int or None, optional
+            Common FPGA reference tick. Defaults to
+            ``self.header.get('referenceTimestamp')``.
+        return_flags : bool, optional
+            If True, also return a dict with ``"rawFlags"``, ``"startOfAcq"``,
+            ``"endOfAcq"``, and ``"acqNumber"``.
+
+        Returns
+        -------
+        np.ndarray or float or tuple
+            Relative timestamps in seconds (float64), or ``(timestamps_s, flags)``
+            when ``return_flags=True``.
+        """
+        ref_ts = (
+            self.header.get("referenceTimestamp")
+            if referenceTimestamp is None
+            else referenceTimestamp
+        )
+
+        if lineIndices is None and cycleIndices is None:
+            lines_per_cycle = int(self.header["linesPerCycle"])
+            if not self.hDataFiles or self.numCycles == 0:
+                empty = np.empty((lines_per_cycle, 0), dtype=np.float64)
+                if not return_flags:
+                    return empty
+                return empty, {
+                    "rawFlags": np.empty((lines_per_cycle, 0), dtype=np.uint32),
+                    "startOfAcq": np.empty((lines_per_cycle, 0), dtype=bool),
+                    "endOfAcq": np.empty((lines_per_cycle, 0), dtype=bool),
+                    "acqNumber": np.empty((lines_per_cycle, 0), dtype=np.uint32),
+                }
+
+            ts_parts = []
+            flag_parts = {"rawFlags": [], "startOfAcq": [], "endOfAcq": [], "acqNumber": []}
+            for df in self.hDataFiles:
+                if return_flags:
+                    ts_df, fl_df = df.getLineTimestamps(
+                        referenceTimestamp=ref_ts, return_flags=True
+                    )
+                    ts_parts.append(ts_df)
+                    for k in flag_parts:
+                        flag_parts[k].append(fl_df[k])
+                else:
+                    ts_parts.append(
+                        df.getLineTimestamps(referenceTimestamp=ref_ts, return_flags=False)
+                    )
+
+            timestamps_s = np.concatenate(ts_parts, axis=1)
+            if not return_flags:
+                return timestamps_s
+            flags = {k: np.concatenate(v, axis=1) for k, v in flag_parts.items()}
+            return timestamps_s, flags
+
+        if lineIndices is None and cycleIndices is not None:
+            raise ValueError("lineIndices must be provided when cycleIndices is specified")
+
+        lineValues = np.asarray(lineIndices)
+        if cycleIndices is None:
+            scalarResult = lineValues.ndim == 0
+            lineValues = lineValues.ravel()
+            if lineValues.size == 0:
+                empty = np.empty(0, dtype=np.float64)
+                if not return_flags:
+                    return empty
+                return empty, {
+                    "rawFlags": np.empty(0, dtype=np.uint32),
+                    "startOfAcq": np.empty(0, dtype=bool),
+                    "endOfAcq": np.empty(0, dtype=bool),
+                    "acqNumber": np.empty(0, dtype=np.uint32),
+                }
+            try:
+                finite = np.all(np.isfinite(lineValues))
+                integral = np.all(lineValues == np.floor(lineValues))
+            except TypeError as exc:
+                raise ValueError("All indices must be finite integers") from exc
+            if not finite or not integral:
+                raise ValueError("All indices must be finite integers")
+            lineValues = lineValues.astype(np.int64)
+            _, _, fileIndices, localCycles = self.getLineDataIdxs(lineValues, None)
+            lines_per_cycle = int(self.header["linesPerCycle"])
+            localLines = ((lineValues - 1) % lines_per_cycle) + 1
+        else:
+            cycleValues = np.asarray(cycleIndices)
+            scalarResult = lineValues.ndim == 0 and cycleValues.ndim == 0
+            lineValues = lineValues.ravel()
+            cycleValues = cycleValues.ravel()
+            if lineValues.size == 0 and cycleValues.size == 0:
+                empty = np.empty(0, dtype=np.float64)
+                if not return_flags:
+                    return empty
+                return empty, {
+                    "rawFlags": np.empty(0, dtype=np.uint32),
+                    "startOfAcq": np.empty(0, dtype=bool),
+                    "endOfAcq": np.empty(0, dtype=bool),
+                    "acqNumber": np.empty(0, dtype=np.uint32),
+                }
+            if cycleValues.size == 1 and lineValues.size > 1:
+                cycleValues = np.full(lineValues.shape, cycleValues[0])
+            if lineValues.size != cycleValues.size:
+                raise ValueError("Number of cycle indices must match number of line indices")
+            try:
+                finite = np.all(np.isfinite(lineValues)) and np.all(np.isfinite(cycleValues))
+                integral = (
+                    np.all(lineValues == np.floor(lineValues))
+                    and np.all(cycleValues == np.floor(cycleValues))
+                )
+            except TypeError as exc:
+                raise ValueError("All indices must be finite integers") from exc
+            if not finite or not integral:
+                raise ValueError("All indices must be finite integers")
+            lineValues = lineValues.astype(np.int64)
+            cycleValues = cycleValues.astype(np.int64)
+            _, _, fileIndices, localCycles = self.getLineDataIdxs(lineValues, cycleValues)
+            localLines = lineValues
+
+        n = localLines.size
+        timestamps_s = np.empty(n, dtype=np.float64)
+        if return_flags:
+            flags = {
+                "rawFlags": np.empty(n, dtype=np.uint32),
+                "startOfAcq": np.empty(n, dtype=bool),
+                "endOfAcq": np.empty(n, dtype=bool),
+                "acqNumber": np.empty(n, dtype=np.uint32),
+            }
+
+        for fileIndex in np.unique(fileIndices):
+            mask = fileIndices == fileIndex
+            df = self.hDataFiles[int(fileIndex) - 1]
+            if return_flags:
+                ts_block, fl_block = df.getLineTimestamps(
+                    localLines[mask],
+                    localCycles[mask],
+                    referenceTimestamp=ref_ts,
+                    return_flags=True,
+                )
+                timestamps_s[mask] = ts_block
+                for k in flags:
+                    flags[k][mask] = fl_block[k]
+            else:
+                timestamps_s[mask] = df.getLineTimestamps(
+                    localLines[mask],
+                    localCycles[mask],
+                    referenceTimestamp=ref_ts,
+                    return_flags=False,
+                )
+
+        if scalarResult:
+            ts_out = float(timestamps_s[0])
+            if not return_flags:
+                return ts_out
+            return ts_out, {
+                "rawFlags": np.uint32(flags["rawFlags"][0]),
+                "startOfAcq": bool(flags["startOfAcq"][0]),
+                "endOfAcq": bool(flags["endOfAcq"][0]),
+                "acqNumber": np.uint32(flags["acqNumber"][0]),
+            }
+
+        return (timestamps_s, flags) if return_flags else timestamps_s
+
+    def getAcquisitionIntervals(self, referenceTimestamp=None) -> np.ndarray:
+        """Return ``(start_s, end_s)`` acquisition epoch intervals across all constituent files."""
+        timestamps_s, flags = self.getLineTimestamps(
+            referenceTimestamp=referenceTimestamp,
+            return_flags=True,
+        )
+        return extractAcquisitionIntervals(
+            timestamps_s.ravel(order="F"),
+            flags["rawFlags"].ravel(order="F"),
+            acq_numbers=flags["acqNumber"].ravel(order="F"),
+        )

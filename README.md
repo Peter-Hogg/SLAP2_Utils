@@ -40,16 +40,40 @@ microscope; analysis packages are responsible for selecting, formatting, or
 applying those offsets.
 
 ## Installation
-Install with pip
+
+Install with [uv](https://docs.astral.sh/uv/) (recommended):
+```bash
+uv add slap2-utils
+```
+
+Or with pip:
 ```bash
 pip install slap2-utils
 ```
 
-
-Clone this repository
-
+For local development with `uv`:
 ```bash
 git clone https://github.com/Peter-Hogg/SLAP2_Utils.git
+cd SLAP2_Utils
+uv sync --dev --extra gpu   # includes CUDA 12 JAX (pynajax) + pynaviz
+uv run pytest
+```
+
+## Multi-rate Alignment, GPU Backend (`pynajax`), and Viewer (`pynaviz`)
+
+```python
+from slap2_utils import DataFile
+from slap2_utils.functions import extract_roi_tsds, align_traces, set_pynapple_backend
+from slap2_utils.dataviewer.pynaviz_viewer import view_traces
+
+set_pynapple_backend("jax")  # GPU-accelerated pynapple via pynajax
+
+df = DataFile("recording.dat")
+roi_tsds, epochs, meta = extract_roi_tsds(df, chIdx=1, group_by_rate=True)
+aligned = align_traces(roi_tsds, time_support=epochs, metadata=meta)
+
+# Launch GPU-accelerated interactive viewer (pygfx + Qt)
+view_traces(df, chIdx=1)
 ```
 ## Contributing
 

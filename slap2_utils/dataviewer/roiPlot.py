@@ -5,9 +5,9 @@ import sys
 from slap2_utils.datafile import DataFile
 from slap2_utils.functions import stim
 
-from plotWindows.roiInspectPlot import  roiViewer
-from plotWindows.allROITraces import  roiTraces
-from plotWindows.roiViewer3D import ROIViewer3D
+from .plotWindows.roiInspectPlot import roiViewer
+from .plotWindows.allROITraces import roiTraces
+from .plotWindows.roiViewer3D import ROIViewer3D
 
 class roiInspector(QMainWindow):
     def __init__(self, file_paths):
