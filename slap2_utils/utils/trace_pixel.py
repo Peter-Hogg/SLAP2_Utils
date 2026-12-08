@@ -132,9 +132,12 @@ class TracePixel:
             sampleOffsets[0, :][len(sampleOffsets[0, :]) - 1] = len(hMemmap)
 
         data_ = []  # List to store the loaded data
+        int16_min = np.iinfo(np.int16).min
         # Extract data from the memory-mapped file using the calculated offsets
         for i in range(sampleOffsets.shape[0]):
-            data_.append(np.take(hMemmap, (sampleOffsets[i, :] - 1), 0))
+            vals = np.take(hMemmap, (sampleOffsets[i, :] - 1), 0).copy()
+            vals[vals == int16_min] = 0
+            data_.append(vals)
         
         self.data = data_  # Assign the loaded data to the class attribute
         self.isLoaded = True  # Mark data as loaded

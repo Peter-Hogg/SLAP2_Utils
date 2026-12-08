@@ -13,8 +13,8 @@ def fast_get_line_data(
     list lineDataNumElements,
     list lineDataStartIdxs,
     int numChannels,
-    int firstCycleOffsetBytes,
-    int bytesPerCycle,
+    int64_t firstCycleOffsetBytes,
+    int64_t bytesPerCycle,
     np.ndarray[np.int64_t, ndim=1] lineIndices_np,
     np.ndarray[np.int64_t, ndim=1] cycleIndices_np,
     np.ndarray[np.int64_t, ndim=1] iChannel_np
@@ -57,20 +57,21 @@ def fast_get_line_data(
         int num_indices = lineIndices_np.shape[0]
         int num_channels = iChannel_np.shape[0]
         list lineData = [None] * num_indices
-        int idx, line_idx, samples_per_channel, line_start_offset
-        int ch_idx, i, precomputed_offset, channel_offset
+        int idx, line_idx, samples_per_channel
+        int ch_idx, i
+        int64_t line_start_offset, precomputed_offset, channel_offset
         int16_t[:, :] result_view
 
     for idx in range(num_indices):
         line_idx = lineIndices[idx] - 1
         samples_per_channel = lineDataNumElements[line_idx] // numChannels
-        line_start_offset = lineDataStartIdxs[line_idx] * 2
+        line_start_offset = <int64_t>lineDataStartIdxs[line_idx] * 2
         result = np.empty((samples_per_channel, num_channels), dtype=np.int16)
         lineData[idx] = result
         result_view = result
         precomputed_offset = (line_start_offset + bytesPerCycle * (cycleIndices[idx] - 1)) // 2
         for ch_idx in range(num_channels):
-            channel_offset = precomputed_offset + samples_per_channel * (iChannel[ch_idx] - 1)
+            channel_offset = precomputed_offset + <int64_t>samples_per_channel * (iChannel[ch_idx] - 1)
             for i in range(samples_per_channel):
                 result_view[i, ch_idx] = hMemmap[i + channel_offset - 1]
 

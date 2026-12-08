@@ -258,9 +258,13 @@ class Trace:
         if not blocks:
             arr = np.empty((len(byte_offsets), 0), dtype=np.int16)
         elif len(blocks) == 1:
-            arr = blocks[0]
+            arr = blocks[0].copy()
         else:
             arr = np.concatenate(blocks, axis=1)
+
+        # Match MATLAB TracePixel.m: intmin('int16') (-32768) is the invalid/masked pixel sentinel
+        if arr.size > 0:
+            arr[arr == np.iinfo(np.int16).min] = 0
 
         trace_pixel.data = [arr[i, :] for i in range(arr.shape[0])]
         trace_pixel.isLoaded = True
@@ -528,6 +532,7 @@ class Trace:
         if sub_files is None:
             sub_files = [self.dataFile]
 
+        int16_min = np.iinfo(np.int16).min
         vals = np.zeros(num_cycles, dtype=np.float64)
         cyc_offset = 0
         for df in sub_files:
@@ -541,9 +546,13 @@ class Trace:
             for _, rel_start, n_sp, m_idx, m_w in active_lines:
                 block = cyc_view[:, rel_start : rel_start + n_sp]
                 if m_idx is None:
-                    chunk_sum += block.sum(axis=1, dtype=np.float64)
+                    # Match MATLAB TracePixel.m: zero out intmin('int16') (-32768) sentinel pixels
+                    valid_mask = block != int16_min
+                    chunk_sum += np.where(valid_mask, block, 0).sum(axis=1, dtype=np.float64)
                 else:
-                    chunk_sum += block[:, m_idx] @ m_w
+                    sub = block[:, m_idx]
+                    valid_mask = sub != int16_min
+                    chunk_sum += np.where(valid_mask, sub, 0) @ m_w
             vals[cyc_offset : cyc_offset + n_cyc] = chunk_sum
             cyc_offset += n_cyc
 
