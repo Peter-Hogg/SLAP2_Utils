@@ -227,11 +227,15 @@ def test_build_scope_payload_and_jax_backend(datafile):
     )
     assert "aligned_traces" in payload
     assert "epochs" in payload
+    assert "roi_activity" in payload
     assert "stim" in payload
     assert "events" in payload
     assert "binned_events" in payload
     assert isinstance(payload["aligned_traces"], nap.TsdFrame)
     assert isinstance(payload["epochs"], nap.IntervalSet)
+    assert isinstance(payload["roi_activity"], nap.TsdTensor)
+    assert payload["roi_activity"].shape[0] == payload["aligned_traces"].shape[0]
+    assert np.any(np.asarray(payload["roi_activity"].values) > 0)
 
     # Verify pynajax (JAX backend) produces matching alignment results
     try:
