@@ -40,6 +40,7 @@ def build_scope_payload(
     method: str = "bin_average",
     stim_times=None,
     events: Optional[nap.TsGroup] = None,
+    recorder=None,
     include_native_groups: bool = True,
     max_native_groups: int = 16,
     backend: Optional[str] = None,
@@ -115,6 +116,14 @@ def build_scope_payload(
         payload["events"] = events
         payload["binned_events"] = align_events(events, target_grid=aligned)
 
+    if recorder is not None:
+        if isinstance(recorder, (nap.Tsd, nap.TsdFrame)):
+            payload["data_recorder"] = recorder
+        else:
+            from ..datarecorder import load_datarecorder
+
+            payload["data_recorder"] = load_datarecorder(recorder, datafile=datafile)
+
     return payload
 
 
@@ -126,6 +135,7 @@ def view_traces(
     method: str = "bin_average",
     stim_times=None,
     events: Optional[nap.TsGroup] = None,
+    recorder=None,
     include_native_groups: bool = True,
     max_native_groups: int = 16,
     backend: Optional[str] = "jax",
@@ -142,6 +152,7 @@ def view_traces(
         method=method,
         stim_times=stim_times,
         events=events,
+        recorder=recorder,
         include_native_groups=include_native_groups,
         max_native_groups=max_native_groups,
         backend=backend,
