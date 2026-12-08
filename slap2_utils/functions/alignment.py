@@ -207,11 +207,20 @@ def extract_roi_tsds(
             integration_pixels = mask
 
         h_trace = Trace(datafile, zIdx=z_idx, chIdx=chIdx)
-        h_trace.setPixelIdxs(rasterPixels=raster_pixels, integrationPixels=integration_pixels)
-        timestamps_s, values = h_trace.extract_native(
+        timestamps_s, values = h_trace.extract_native_from_masks(
+            rasterPixels=raster_pixels,
+            integrationPixels=integration_pixels,
             line_timestamps=line_timestamps,
             aggregation=aggregation,
         )
+        if timestamps_s.size == 0:
+            # Fallback if ROI metadata imageMode doesn't match the scan plan (e.g. full-FOV raster)
+            timestamps_s, values = h_trace.extract_native_from_masks(
+                rasterPixels=mask,
+                integrationPixels=mask,
+                line_timestamps=line_timestamps,
+                aggregation=aggregation,
+            )
 
         tsd = nap.Tsd(t=timestamps_s, d=values, time_support=time_support)
         effective_rate = _estimate_effective_rate(tsd)

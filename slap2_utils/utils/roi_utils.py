@@ -2,6 +2,31 @@ import numpy as np
 import tifffile
 import json
 
+def _fill_roi_mask(mask, roi):
+    """Fill a 2D ``(dmdPixelsPerColumn, dmdPixelsPerRow)`` mask for a ``slapROI``."""
+    roi_shape = np.asarray(roi.shapeData)
+    n_rows, n_cols = mask.shape
+
+    if getattr(roi, "roiType", None) == "RectangleRoi" or (
+        roi_shape.ndim == 2 and roi_shape.shape[0] == 4 and roi_shape.shape[1] == 1
+    ):
+        # MATLAB RectangleRoi shapeData is [x, y, width, height] (1-based)
+        vals = roi_shape.ravel().astype(float)
+        x0 = max(0, int(np.floor(vals[0])) - 1)
+        y0 = max(0, int(np.floor(vals[1])) - 1)
+        w = max(0, int(np.round(vals[2])))
+        h = max(0, int(np.round(vals[3])))
+        x1 = min(n_cols, x0 + w)
+        y1 = min(n_rows, y0 + h)
+        mask[y0:y1, x0:x1] = True if mask.dtype == bool else 1
+        return mask
+
+    rows = np.clip(roi_shape[0].astype(int) - 1, 0, n_rows - 1)
+    cols = np.clip(roi_shape[1].astype(int) - 1, 0, n_cols - 1)
+    mask[rows, cols] = True if mask.dtype == bool else 1
+    return mask
+
+
 def roiImg(datafile, idx):
     """Return ROI coordinates as a 2D array.
 
@@ -20,13 +45,10 @@ def roiImg(datafile, idx):
     img : ``np.array``
         A 2D array with integers 0 or 1 indicating pixels belonging to the ROI.
     """
-
-
-    roi_shape = datafile.metaData.AcquisitionContainer.ROIs[idx].shapeData
+    roi = datafile.metaData.AcquisitionContainer.ROIs[idx]
     img = np.zeros((int(datafile.header['dmdPixelsPerColumn']),
                      int(datafile.header['dmdPixelsPerRow'])), dtype=np.uint32)
-    img[roi_shape[0].astype('int')-1,roi_shape[1].astype('int')-1] = 1
-    return img
+    return _fill_roi_mask(img, roi)
 
 
 
@@ -48,13 +70,11 @@ def roiBoolean(datafile, idx):
     booleanPixels : ``np.array``
         A 2D array with booleans indicating pixels belonging to the ROI.
     """
-    roi_shape = datafile.metaData.AcquisitionContainer.ROIs[idx].shapeData
-    booleanPixels=np.full((int(datafile.header['dmdPixelsPerColumn']),
+    roi = datafile.metaData.AcquisitionContainer.ROIs[idx]
+    booleanPixels = np.full((int(datafile.header['dmdPixelsPerColumn']),
                                 int(datafile.header['dmdPixelsPerRow'])),
-                                False)
-    booleanPixels[roi_shape[0].astype('int')-1,roi_shape[1].astype('int')-1] = True   
-    
-    return booleanPixels
+                                False, dtype=bool)
+    return _fill_roi_mask(booleanPixels, roi)
 
 def roiLabels(datafile, refStackPath=None):
     """Return ROI labels as a 3D array with each plane representing a Z-stack.

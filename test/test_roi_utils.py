@@ -50,3 +50,17 @@ def test_roiLabels_without_refstack():
     assert labels[0, 0, 0] == 1
     assert labels[0, 1, 1] == 1
     assert labels[0, 2, 2] == 1
+
+
+def test_roiBoolean_rectangle_roi():
+    df = DummyDataFile()
+    rect_roi = DummyROI(np.array([[2.0], [1.0], [3.0], [2.0]]), 10)
+    rect_roi.roiType = "RectangleRoi"
+    df.metaData = DummyMetaData([rect_roi])
+
+    mask = roiBoolean(df, 0)
+    assert mask.shape == (5, 5)
+    assert int(mask.sum()) == 6
+    assert np.all(mask[0:2, 1:4])
+    assert not mask[0, 0]
+    assert not mask[2, 1]

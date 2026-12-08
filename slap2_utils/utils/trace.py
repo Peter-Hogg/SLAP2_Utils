@@ -89,7 +89,7 @@ class Trace:
             
         elif (isinstance(rasterPixels, np.ndarray) and np.issubdtype(rasterPixels.dtype, np.bool_)):
             rasterPixels = self.checkMapDims(rasterPixels)
-            rasterPixels = np.where(rasterPixels.ravel('f'))[0]
+            rasterPixels = np.where(rasterPixels.ravel('f'))[0] + 1
 
         if ~np.any(integrationPixels):
             integrationPixels = np.array([])
@@ -381,6 +381,178 @@ class Trace:
             values = values[order]
 
         return timestamps_s, values
+
+    def _resolve_valid_superpixels(self, rasterPixels=None, integrationPixels=None):
+        """Map boolean masks to ``(validSuperPixelIDs, validCounts, sp_count_map)`` without building TracePixel objects."""
+        dmdNumPix = int(
+            self.dataFile.header["dmdPixelsPerRow"]
+            * self.dataFile.header["dmdPixelsPerColumn"]
+        )
+        parts = []
+        if rasterPixels is not None and np.any(rasterPixels):
+            if isinstance(rasterPixels, np.ndarray) and np.issubdtype(rasterPixels.dtype, np.bool_):
+                r_map = self.checkMapDims(rasterPixels)
+                parts.append(np.where(r_map.ravel("f"))[0] + 1)
+            else:
+                parts.append(np.asarray(rasterPixels).ravel())
+        if integrationPixels is not None and np.any(integrationPixels):
+            if isinstance(integrationPixels, np.ndarray) and np.issubdtype(integrationPixels.dtype, np.bool_):
+                i_map = self.checkMapDims(integrationPixels)
+                parts.append(np.where(i_map.ravel("f"))[0] + dmdNumPix + 1)
+            else:
+                parts.append(np.asarray(integrationPixels).ravel())
+
+        if not parts:
+            return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.int64), {}
+
+        pixelIDs = np.unique(np.concatenate(parts).astype(np.int64)) - 1
+        src_sorted, dst_sorted, sp_count_map = self._get_z_replacement_lookup()
+        if pixelIDs.size == 0 or src_sorted.size == 0:
+            return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.int64), sp_count_map
+
+        pos = np.searchsorted(src_sorted, pixelIDs, side="left")
+        in_bounds = pos < src_sorted.size
+        matched = np.zeros(pixelIDs.shape, dtype=bool)
+        matched[in_bounds] = src_sorted[pos[in_bounds]] == pixelIDs[in_bounds]
+        valid_ids = dst_sorted[pos[matched]]
+        valid_ids, valid_counts = np.unique(valid_ids, return_counts=True)
+        return valid_ids, valid_counts, sp_count_map
+
+    def extract_native_from_masks(
+        self,
+        rasterPixels=None,
+        integrationPixels=None,
+        line_timestamps=None,
+        aggregation="weighted_sum",
+        large_roi_threshold=4096,
+    ):
+        """Extract native-rate ``(timestamps_s, values)`` directly from boolean masks.
+
+        For standard ROIs (<= ``large_roi_threshold`` superpixels), delegates to
+        ``setPixelIdxs`` + ``extract_native``. For large raster ROIs (e.g.
+        full-FOV 1,024,000-pixel scans), aggregates directly from memory-mapped
+        cycle slices without instantiating per-pixel ``TracePixel`` objects.
+        """
+        if aggregation not in ("weighted_sum", "weighted_mean"):
+            raise ValueError(
+                f"aggregation must be 'weighted_sum' or 'weighted_mean', got {aggregation!r}"
+            )
+
+        valid_ids, valid_counts, sp_count_map = self._resolve_valid_superpixels(
+            rasterPixels=rasterPixels,
+            integrationPixels=integrationPixels,
+        )
+        if valid_ids.size == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+        if valid_ids.size <= large_roi_threshold:
+            self.setPixelIdxs(rasterPixels=rasterPixels, integrationPixels=integrationPixels)
+            return self.extract_native(
+                line_timestamps=line_timestamps,
+                aggregation=aggregation,
+            )
+
+        # Fast vectorized cycle-sliced path for large raster ROIs (e.g. full-FOV)
+        lines_per_cycle = int(self.dataFile.header["linesPerCycle"])
+        num_cycles = int(self.dataFile.numCycles)
+        if lines_per_cycle == 0 or num_cycles == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+        if line_timestamps is None:
+            ts_grid = self.dataFile.getLineTimestamps()
+        else:
+            ts_grid = np.asarray(line_timestamps, dtype=np.float64)
+            if ts_grid.ndim == 1:
+                ts_grid = ts_grid.reshape((lines_per_cycle, num_cycles), order="F")
+
+        # valid_ids is already sorted from np.unique
+        weights_by_valid = np.array(
+            [
+                float(cnt) / float(sp_count_map[int(sp)])
+                if sp_count_map.get(int(sp), 0) > 0
+                else 1.0
+                for sp, cnt in zip(valid_ids, valid_counts)
+            ],
+            dtype=np.float64,
+        )
+        all_unit_weights = bool(np.allclose(weights_by_valid, 1.0))
+
+        first_cycle_offset_samples = int(self.dataFile.header["firstCycleOffsetBytes"]) // 2
+        ch_mult = int(self.chIdx) - 1
+
+        # Collect active lines for self.zIdx
+        active_lines = []
+        total_weight = 0.0
+        for lineIdx in range(len(self.dataFile.lineSuperPixelIDs)):
+            if int(self.dataFile.lineFastZIdxs[lineIdx]) != int(self.zIdx):
+                continue
+            raw_sp = self.dataFile.lineSuperPixelIDs[lineIdx]
+            if isinstance(raw_sp, list):
+                sp_ids = raw_sp[0] if len(raw_sp) > 0 else np.empty(0, dtype=np.uint32)
+            elif getattr(raw_sp, "ndim", 1) > 1:
+                sp_ids = raw_sp[0] if raw_sp.size > 0 else np.empty(0, dtype=np.uint32)
+            else:
+                sp_ids = np.asarray(raw_sp).ravel()
+
+            n_sp = int(sp_ids.size)
+            if n_sp == 0:
+                continue
+
+            pos = np.searchsorted(valid_ids, sp_ids, side="left")
+            in_bounds = pos < valid_ids.size
+            matched = np.zeros(n_sp, dtype=bool)
+            matched[in_bounds] = valid_ids[pos[in_bounds]] == sp_ids[in_bounds]
+            if not np.any(matched):
+                continue
+
+            rel_start = (
+                int(self.dataFile.lineDataStartIdxs[lineIdx])
+                - 1
+                + n_sp * ch_mult
+                - first_cycle_offset_samples
+            )
+            full_line = bool(np.all(matched))
+            if full_line and all_unit_weights:
+                active_lines.append((lineIdx, rel_start, n_sp, None, None))
+                total_weight += float(n_sp)
+            else:
+                m_idx = np.flatnonzero(matched)
+                m_w = weights_by_valid[pos[m_idx]]
+                active_lines.append((lineIdx, rel_start, n_sp, m_idx, m_w))
+                total_weight += float(np.sum(m_w))
+
+        if not active_lines:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+        sub_files = getattr(self.dataFile, "hDataFiles", None)
+        if sub_files is None:
+            sub_files = [self.dataFile]
+
+        vals = np.zeros(num_cycles, dtype=np.float64)
+        cyc_offset = 0
+        for df in sub_files:
+            n_cyc = int(df.numCycles)
+            if n_cyc == 0:
+                continue
+            f_first = int(df.header["firstCycleOffsetBytes"]) // 2
+            f_stride = int(df.header["bytesPerCycle"]) // 2
+            cyc_view = df.rawData[f_first : f_first + n_cyc * f_stride].reshape(n_cyc, f_stride)
+            chunk_sum = np.zeros(n_cyc, dtype=np.float64)
+            for _, rel_start, n_sp, m_idx, m_w in active_lines:
+                block = cyc_view[:, rel_start : rel_start + n_sp]
+                if m_idx is None:
+                    chunk_sum += block.sum(axis=1, dtype=np.float64)
+                else:
+                    chunk_sum += block[:, m_idx] @ m_w
+            vals[cyc_offset : cyc_offset + n_cyc] = chunk_sum
+            cyc_offset += n_cyc
+
+        if aggregation == "weighted_mean" and total_weight > 0:
+            vals /= total_weight
+
+        active_line_idxs = np.array([entry[0] for entry in active_lines], dtype=np.int64)
+        timestamps_s = np.mean(ts_grid[active_line_idxs, :], axis=0)
+        return timestamps_s, vals
 
 
     def getRawSuperPixel(self,superpixel=1):
