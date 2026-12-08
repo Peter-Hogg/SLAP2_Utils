@@ -49,6 +49,7 @@ cupy = ["cupy"]
 cuda11x = ["cupy-cuda11x"]
 cuda12x = ["cupy-cuda12x", "jax[cuda12]"]
 gpu = ["jax[cuda12]"]
+napari = ["napari"]
 examples = ["notebook"]
 
 [dependency-groups]
