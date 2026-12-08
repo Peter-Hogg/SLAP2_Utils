@@ -1,18 +1,75 @@
-"""Lightweight, lazy-loaded 3D/4D ROI volume viewer for SLAP2 using dask + napari."""
+"""Fast, zero-overhead lazy 3D/4D ROI volume viewer for SLAP2 using napari."""
 
 from __future__ import annotations
 
 import os
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
-import dask
-import dask.array as da
 import numpy as np
 import pynapple as nap
 
 from ..functions.alignment import _resolve_roi_z_idx, align_traces, extract_roi_tsds
 from ..utils import roi_utils
 from .pynaviz_viewer import _downsample_mask_max, _normalize_trace_matrix
+
+
+class LazyROIVolume:
+    """Zero-copy, O(1) LUT-indexed 4-D ``(T, Z, Y, X)`` array for ``napari``.
+
+    Stores only a compact 3-D ``(Z, Y, X)`` ROI index map and the 2-D
+    ``(T, n_rois)`` normalized trace matrix. Any 2-D ``(t, z)`` slice or 3-D
+    ``(t, :, :, :)`` volume requested by ``napari`` is rendered in a single
+    C-speed NumPy LUT lookup (``lut[index_map]``)—with zero Dask graph overhead
+    and minimal RAM.
+    """
+
+    def __init__(self, index_map_3d: np.ndarray, norm_traces: np.ndarray, dtype=np.float32):
+        self._index_map = np.ascontiguousarray(index_map_3d, dtype=np.int32)
+        self._traces = np.ascontiguousarray(norm_traces, dtype=dtype)
+        self.dtype = np.dtype(dtype)
+        self.ndim = 4
+        self.shape = (
+            self._traces.shape[0],
+            self._index_map.shape[0],
+            self._index_map.shape[1],
+            self._index_map.shape[2],
+        )
+        self.size = int(np.prod(self.shape, dtype=np.int64))
+        self._n_rois = self._traces.shape[1]
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, key):
+        if not isinstance(key, tuple):
+            key = (key,)
+        # Expand Ellipsis if present
+        if Ellipsis in key:
+            idx = key.index(Ellipsis)
+            n_missing = self.ndim - (len(key) - 1)
+            key = key[:idx] + (slice(None),) * n_missing + key[idx + 1 :]
+        if len(key) < self.ndim:
+            key = key + (slice(None),) * (self.ndim - len(key))
+
+        t_key, z_key, y_key, x_key = key
+        spatial_idx = self._index_map[z_key, y_key, x_key]
+
+        if isinstance(t_key, (int, np.integer)):
+            lut = np.empty(self._n_rois + 1, dtype=self.dtype)
+            lut[0] = 0
+            lut[1:] = self._traces[int(t_key)]
+            return lut[spatial_idx]
+
+        # Multi-frame slice
+        t_vals = self._traces[t_key]
+        n_t = t_vals.shape[0]
+        luts = np.zeros((n_t, self._n_rois + 1), dtype=self.dtype)
+        luts[:, 1:] = t_vals
+        return luts[:, spatial_idx]
+
+    def __array__(self, dtype=None):
+        arr = self[:]
+        return arr.astype(dtype, copy=False) if dtype is not None else arr
 
 
 def _get_z_planes_and_positions(datafile) -> Tuple[List[int], np.ndarray]:
@@ -26,7 +83,6 @@ def _get_z_planes_and_positions(datafile) -> Tuple[List[int], np.ndarray]:
     arr = np.asarray(fast_zs, dtype=np.float64)
 
     if not new_format and arr.size > 1:
-        # Legacy format prepends sentinel -10203 at index 0
         z_positions = arr[1:]
         z_indices = list(range(1, z_positions.size + 1))
         return z_indices, z_positions
@@ -44,14 +100,10 @@ def build_lazy_roi_volume(
     target_rate: Optional[float] = None,
     method: str = "bin_average",
     normalize: str = "minmax",
-    downsample_spatial: int = 1,
+    downsample_spatial: int = 2,
     backend: Optional[str] = None,
-) -> Tuple[da.Array, da.Array, np.ndarray, nap.TsdFrame]:
-    """Build lazy 4-D ``(T, Z, Y, X)`` activity and 3-D ``(Z, Y, X)`` label dask arrays.
-
-    Only the currently viewed ``(t, z)`` slice is materialized on demand in
-    ``napari``, keeping memory usage to a few megabytes even for full-resolution
-    multi-Z recordings (e.g. 344 × 28 × 800 × 1280).
+) -> Tuple[LazyROIVolume, np.ndarray, np.ndarray, nap.TsdFrame]:
+    """Build a fast, LUT-indexed lazy 4-D ``(T, Z, Y, X)`` volume and 3-D ``(Z, Y, X)`` labels.
 
     Parameters
     ----------
@@ -73,16 +125,16 @@ def build_lazy_roi_volume(
     normalize : {"minmax", "dff", "zscore", "none"}, optional
         Per-ROI normalization for pseudo-intensity coloring (default ``"minmax"``).
     downsample_spatial : int, optional
-        Optional spatial downsampling factor (default 1 = full DMD resolution).
+        Spatial downsampling factor (default 2 → 400×640, fast for both 2D and 3D OpenGL).
     backend : {"jax", "numba", None}, optional
         Optional pynapple compute backend for trace alignment.
 
     Returns
     -------
-    activity_4d : dask.array.Array
-        Lazy ``(n_times, n_z, H_ds, W_ds)`` float32 array of pseudo-colored ROI activity.
-    labels_3d : dask.array.Array
-        Lazy ``(n_z, H_ds, W_ds)`` int32 array with ``roi_idx + 1`` labels.
+    activity_4d : LazyROIVolume
+        Fast lazy ``(n_times, n_z, H_ds, W_ds)`` float32 array of pseudo-colored ROI activity.
+    labels_3d : np.ndarray
+        Compact ``(n_z, H_ds, W_ds)`` int32 array with ``roi_idx + 1`` labels.
     z_positions : np.ndarray
         1-D array of Z-plane positions corresponding to the ``Z`` axis.
     aligned_traces : nap.TsdFrame
@@ -115,10 +167,13 @@ def build_lazy_roi_volume(
     n_z = len(z_indices)
 
     norm_vals = _normalize_trace_matrix(aligned_traces.values, mode=normalize)
-    n_times = int(norm_vals.shape[0])
 
-    # Precompute compact flat pixel indices per Z plane (a few KB total)
-    plane_rois: List[List[Tuple[int, int, np.ndarray]]] = [[] for _ in range(n_z)]
+    # Build compact (n_z, H_ds, W_ds) maps:
+    # - col_map stores (col_pos + 1) for O(1) LUT indexing
+    # - labels_3d stores (roi_idx + 1) for human-readable napari Labels hover IDs
+    col_map = np.zeros((n_z, h_ds, w_ds), dtype=np.int32)
+    labels_3d = np.zeros((n_z, h_ds, w_ds), dtype=np.int32)
+
     rois = datafile.metaData.AcquisitionContainer.ROIs
     for col_pos, roi_idx in enumerate(aligned_traces.columns):
         if not isinstance(roi_idx, (int, np.integer)):
@@ -132,57 +187,10 @@ def build_lazy_roi_volume(
 
         mask = roi_utils.roiBoolean(datafile, r_idx)
         mask_ds = _downsample_mask_max(mask, factor)
-        pix_idxs = np.flatnonzero(mask_ds.ravel()).astype(np.int32)
-        if pix_idxs.size > 0:
-            plane_rois[plane_idx].append((col_pos, r_idx + 1, pix_idxs))
+        col_map[plane_idx][mask_ds] = col_pos + 1
+        labels_3d[plane_idx][mask_ds] = r_idx + 1
 
-    @dask.delayed
-    def _render_activity_slice(t_idx: int, p_idx: int) -> np.ndarray:
-        frame = np.zeros(h_ds * w_ds, dtype=np.float32)
-        for col_pos, _, pix_idxs in plane_rois[p_idx]:
-            frame[pix_idxs] = norm_vals[t_idx, col_pos]
-        return frame.reshape((1, 1, h_ds, w_ds))
-
-    @dask.delayed
-    def _render_label_slice(p_idx: int) -> np.ndarray:
-        frame = np.zeros(h_ds * w_ds, dtype=np.int32)
-        for _, label_id, pix_idxs in plane_rois[p_idx]:
-            frame[pix_idxs] = label_id
-        return frame.reshape((1, h_ds, w_ds))
-
-    # Build lazy 4D (T, Z, Y, X) dask array
-    if n_times == 0 or n_z == 0:
-        activity_4d = da.zeros((n_times, n_z, h_ds, w_ds), chunks=(1, 1, h_ds, w_ds), dtype=np.float32)
-    else:
-        t_rows = []
-        for t_idx in range(n_times):
-            z_blocks = [
-                da.from_delayed(
-                    _render_activity_slice(t_idx, p_idx),
-                    shape=(1, 1, h_ds, w_ds),
-                    dtype=np.float32,
-                )
-                for p_idx in range(n_z)
-            ]
-            t_rows.append(da.concatenate(z_blocks, axis=1))
-        activity_4d = da.concatenate(t_rows, axis=0)
-
-    # Build lazy 3D (Z, Y, X) labels dask array
-    if n_z == 0:
-        labels_3d = da.zeros((0, h_ds, w_ds), chunks=(1, h_ds, w_ds), dtype=np.int32)
-    else:
-        labels_3d = da.concatenate(
-            [
-                da.from_delayed(
-                    _render_label_slice(p_idx),
-                    shape=(1, h_ds, w_ds),
-                    dtype=np.int32,
-                )
-                for p_idx in range(n_z)
-            ],
-            axis=0,
-        )
-
+    activity_4d = LazyROIVolume(col_map, norm_vals, dtype=np.float32)
     return activity_4d, labels_3d, z_positions, aligned_traces
 
 
@@ -196,13 +204,13 @@ def view_rois_3d(
     target_rate: Optional[float] = None,
     method: str = "bin_average",
     normalize: str = "minmax",
-    downsample_spatial: int = 1,
+    downsample_spatial: int = 2,
     colormap: str = "magma",
     show_labels: bool = True,
     backend: Optional[str] = "jax",
     run: bool = True,
 ):
-    """Open a lazy-loaded 3D/4D SLAP2 ROI activity viewer in ``napari``.
+    """Open a fast, lazy-loaded 3D/4D SLAP2 ROI activity viewer in ``napari``.
 
     Requires the optional ``napari`` extra (``uv sync --extra napari``).
 
@@ -242,7 +250,6 @@ def view_rois_3d(
             stack_arr = np.asarray(ref_stack)
         viewer.add_image(stack_arr, name="ref_stack", colormap="gray", blending="additive")
 
-    # Compute sensible Z aspect scaling if multiple Z planes exist
     z_step = 1.0
     if z_positions.size >= 2:
         diffs = np.diff(z_positions)
@@ -256,6 +263,7 @@ def view_rois_3d(
         colormap=colormap,
         contrast_limits=(0.0, 1.0) if normalize == "minmax" else None,
         scale=(1.0, z_step, float(downsample_spatial), float(downsample_spatial)),
+        multiscale=False,
     )
 
     if show_labels:

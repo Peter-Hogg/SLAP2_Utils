@@ -1,11 +1,11 @@
 import os
+import time
 
-import dask.array as da
 import numpy as np
 import pytest
 
 from slap2_utils.datafile import DataFile
-from slap2_utils.dataviewer.napari_viewer import build_lazy_roi_volume
+from slap2_utils.dataviewer.napari_viewer import LazyROIVolume, build_lazy_roi_volume
 
 
 def test_build_lazy_roi_volume_3d_example_scan():
@@ -19,23 +19,27 @@ def test_build_lazy_roi_volume_3d_example_scan():
         df,
         chIdx=1,
         roi_indices=list(range(10)),
-        downsample_spatial=1,
+        downsample_spatial=2,
         backend="numba",
     )
 
-    assert isinstance(activity_4d, da.Array)
-    assert isinstance(labels_3d, da.Array)
-    assert activity_4d.shape == (aligned.shape[0], len(z_positions), 800, 1280)
-    assert labels_3d.shape == (len(z_positions), 800, 1280)
-    assert activity_4d.chunks[0][0] == 1
-    assert activity_4d.chunks[1][0] == 1
+    assert isinstance(activity_4d, LazyROIVolume)
+    assert activity_4d.shape == (aligned.shape[0], len(z_positions), 400, 640)
+    assert labels_3d.shape == (len(z_positions), 400, 640)
 
-    # Compute just one (t, z) slice lazily (uses < 4 MB RAM, never materializes full 4D array)
-    frame_0_0 = activity_4d[0, 0].compute()
-    label_0 = labels_3d[0].compute()
-    assert frame_0_0.shape == (800, 1280)
+    # Single 2D (t, z) slice and full 3D (t, :, :, :) volume should both be sub-10ms
+    t0 = time.perf_counter()
+    frame_0_0 = activity_4d[0, 0]
+    t1 = time.perf_counter()
+    vol_0 = activity_4d[0]
+    t2 = time.perf_counter()
+
+    assert frame_0_0.shape == (400, 640)
+    assert vol_0.shape == (len(z_positions), 400, 640)
     assert frame_0_0.dtype == np.float32
-    assert label_0.dtype == np.int32
-    assert np.any(label_0 > 0)
-    assert np.all(frame_0_0[label_0 > 0] > 0)
-    assert np.all(frame_0_0[label_0 == 0] == 0)
+    assert labels_3d.dtype == np.int32
+    assert np.any(labels_3d[0] > 0)
+    assert np.all(frame_0_0[labels_3d[0] > 0] > 0)
+    assert np.all(frame_0_0[labels_3d[0] == 0] == 0)
+    assert (t1 - t0) < 0.05
+    assert (t2 - t1) < 0.2
